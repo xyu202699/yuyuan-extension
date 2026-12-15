@@ -80,6 +80,40 @@ export async function getPresetSnapshot(name) {
     return clonePlain(preset);
 }
 
+async function refreshPromptList(openaiModule, isCurrent) {
+    const promptManager = openaiModule.promptManager;
+    if (!promptManager) {
+        await openaiModule.setupChatCompletionPromptManager?.(openaiModule.oai_settings);
+        return;
+    }
+
+    const list = promptManager.listElement;
+    const renderRows = promptManager.renderPromptManagerListItems;
+    // Grouping plugins mount the list inside their own wrapper. TauriTavern's
+    // full render expects the native header to be a direct sibling of the list.
+    if (typeof renderRows === 'function' && (renderRows.__baiBaiToolkitPresetVueListPatched ||
+        list?.closest?.('.bai-bai-preset-vue-list-host'))) {
+        await promptManager.renderPromptManagerListItems();
+        return;
+    }
+
+    // false updates the view without a generation preview. Newer hosts defer
+    // this call while the drawer is obscured, even if the list is mounted.
+    if (typeof promptManager.render === 'function') await promptManager.render(false);
+    else if (typeof renderRows !== 'function') {
+        await openaiModule.setupChatCompletionPromptManager?.(openaiModule.oai_settings);
+        return;
+    }
+    if (!isCurrent() || typeof renderRows !== 'function') return;
+    const mounted = promptManager.listElement;
+    if (!mounted?.isConnected) return;
+    const rows = mounted.querySelectorAll(':scope > [data-pm-identifier]');
+    const expected = getGlobalPromptOrder(openaiModule.oai_settings);
+    if (rows.length !== expected.length || expected.some((entry, i) => entry.identifier !== rows[i].dataset.pmIdentifier)) {
+        await promptManager.renderPromptManagerListItems();
+    }
+}
+
 export async function savePresetSnapshot(name, preset, { refreshCurrent = true } = {}) {
     const { manager, openaiModule, scriptModule } = await getPresetContext();
     await manager.savePreset(name, clonePlain(preset), { skipUpdate: true });
@@ -87,13 +121,24 @@ export async function savePresetSnapshot(name, preset, { refreshCurrent = true }
     const memoryPreset = manager.getCompletionPresetByName(name);
     if (memoryPreset) replaceObject(memoryPreset, preset);
 
-    if (refreshCurrent && name === manager.getSelectedPresetName()) {
+    const isCurrent = () => name === manager.getSelectedPresetName();
+    if (refreshCurrent && isCurrent()) {
+        const live = openaiModule.oai_settings;
+        const view = openaiModule.promptManager?.serviceSettings;
         for (const key of ['prompts', 'prompt_order', 'extensions']) {
-            if (Object.hasOwn(preset, key)) openaiModule.oai_settings[key] = clonePlain(preset[key]);
+            if (!Object.hasOwn(preset, key)) continue;
+            live[key] = clonePlain(preset[key]);
+            if (view && view !== live) view[key] = live[key];
         }
         syncExternalGroupRuntime(name, preset);
-        openaiModule.setupChatCompletionPromptManager?.(openaiModule.oai_settings);
         scriptModule.saveSettingsDebounced?.();
+        try {
+            await refreshPromptList(openaiModule, isCurrent);
+        } catch (error) {
+            // The write already succeeded. Never prompt the user to insert a second copy.
+            console.warn('[yuyuan-preset-editor] prompt list refresh failed', error);
+            if (isCurrent()) (globalThis.top || globalThis).toastr?.warning?.('预设已保存，列表刷新失败，请重新打开预设');
+        }
     }
 }
 

@@ -1,5 +1,5 @@
 const MODULE_NAME = 'yuyuan-extension';
-const EXTENSION_VERSION = '0.9.36';
+const EXTENSION_VERSION = '0.9.37';
 const REMOTE_CORE_URL = 'https://yuyuan111.pages.dev/yuyuan.js';
 const REGEX_GROUPS_MODULE = 'modules/regex-groups/index.js';
 const PRESET_EDITOR_MODULE = 'modules/preset-editor/index.js';
@@ -1263,7 +1263,7 @@ function registerSettingsPanel() {
     panel.innerHTML = `
         <div class="inline-drawer">
             <div class="inline-drawer-toggle inline-drawer-header">
-                <b>芋圆小屋♡°.•</b>
+                <b>芋圆小屋♡°.•<span id="yuyuan-extension-update-ready" role="status" hidden>有更新</span></b>
                 <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down interactable" tabindex="0"></div>
             </div>
             <div class="inline-drawer-content">
@@ -1341,6 +1341,7 @@ function registerSettingsPanel() {
                 </div>
             </div>
         </div>`;
+    panel.querySelector('#yuyuan-extension-update-ready').hidden = !root.__YUYUAN_EXTENSION_UPDATED_VERSION__;
     host.appendChild(panel);
     const modules = [...panel.querySelectorAll('.yuyuan-ext-modules > .yuyuan-ext-module')];
     for (const module of modules) {
