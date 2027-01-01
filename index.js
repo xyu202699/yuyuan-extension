@@ -1,5 +1,5 @@
 const MODULE_NAME = 'yuyuan-extension';
-const EXTENSION_VERSION = '0.9.37';
+const EXTENSION_VERSION = '0.9.38';
 const REMOTE_CORE_URL = 'https://yuyuan111.pages.dev/yuyuan.js';
 const REGEX_GROUPS_MODULE = 'modules/regex-groups/index.js';
 const PRESET_EDITOR_MODULE = 'modules/preset-editor/index.js';
@@ -10,6 +10,9 @@ const DOCK_STYLE = 'modules/dock/style.css';
 const UPDATER_MODULE = 'modules/updater/index.js';
 const SAFE_MODE_KEY = 'yuyuan_extension_safe_mode';
 const DIAG_KEY = 'yuyuan_extension_diag_v1';
+const BEFORE_SAFE_KEY = 'yuyuan.extension.beforeSafe.v1';
+const START_TRACE_KEY = 'yuyuan.startTrace.v1';
+const LIGHT_START_KEY = 'yuyuan.lightStart.v1';
 const UI_PREFS_KEY = 'yuyuan_extension_ui_v1';
 const STORE_KEY = 'xhs_data_v1';
 const DEFAULT_UI_PREFS = Object.freeze({ phoneEnabled: true, floatingBall: true, magicWand: true, quickReplyButton: true, regexManager: true, presetEditor: true, worldInfoTools: true, messageCorrector: false, messageCorrectorNewOnly: true });
@@ -679,14 +682,12 @@ function readDiagnostics() {
     } catch { return {}; }
 }
 
-function writeDiagnostics(patch = {}, includeSize = false) {
+function writeDiagnostics(patch = {}, includeSize = false, persist = true) {
     const root = getRootWindow();
     try {
         const ctx = root.SillyTavern?.getContext?.();
-        // Ordinary click diagnostics only inspect the native reference. Some
-        // variable providers clone the entire save; reserve that for explicit
-        // diagnostics and errors, never the interaction path.
-        const data = includeSize ? readPhoneData() : ctx?.chatMetadata?.variables?.[STORE_KEY];
+        // Avoid cloning or serializing the chat on errors, clicks and recovery.
+        const data = ctx?.chatMetadata?.variables?.[STORE_KEY] ?? (includeSize ? readPhoneData() : null);
         const previous = readDiagnostics();
         const next = {
             ...previous,
@@ -708,7 +709,9 @@ function writeDiagnostics(patch = {}, includeSize = false) {
             next.dataKiB = Math.round(json.length * 2 / 1024);
             next.domNodes = root.document.querySelectorAll('#xhs-float *').length;
         }
-        root.localStorage.setItem(DIAG_KEY, JSON.stringify(next));
+        if (persist) {
+            try { root.localStorage.setItem(DIAG_KEY, JSON.stringify(next)); } catch {}
+        }
         return next;
     } catch (error) {
         return { version: EXTENSION_VERSION, at: new Date().toISOString(), diagnosticError: String(error?.message || error) };
@@ -726,24 +729,27 @@ function installDiagnostics() {
         if (button.hasAttribute?.('data-action') && !button.closest('#xhs-float')) return;
         const action = button.getAttribute?.('data-action') || button.id || button.tagName;
         root.__YUYUAN_LAST_ACTION__ = String(action).slice(0, 100);
+        if (button.id === 'xhs-float-btn' || button.id === 'yuyuan-extension-open') {
+            writeDiagnostics({ phase: 'opening' });
+        }
         if (timer) root.clearTimeout(timer);
         timer = root.setTimeout(() => {
             timer = 0;
-            writeDiagnostics({ phase: 'idle' }, false);
+            if (!isSafeMode()) writeDiagnostics({ phase: 'idle' });
         }, 500);
     }, true);
     root.addEventListener('error', event => {
         const message = String(event?.message || event?.error?.message || 'unknown error');
         const stack = String(event?.error?.stack || '');
         if (!/yuyuan|xhs|yc[A-Z_]|芋圆/i.test(`${message}\n${stack}`)) return;
-        writeDiagnostics({ phase: 'error', lastError: message.slice(0, 600), lastStack: stack.slice(0, 1600) }, true);
+        writeDiagnostics({ phase: 'error', lastError: message.slice(0, 600), lastStack: stack.slice(0, 1600) });
     });
     root.addEventListener('unhandledrejection', event => {
         const reason = event?.reason;
         const message = String(reason?.message || reason || 'unhandled rejection');
         const stack = String(reason?.stack || '');
         if (!/yuyuan|xhs|yc[A-Z_]|芋圆/i.test(`${message}\n${stack}`)) return;
-        writeDiagnostics({ phase: 'rejection', lastError: message.slice(0, 600), lastStack: stack.slice(0, 1600) }, true);
+        writeDiagnostics({ phase: 'rejection', lastError: message.slice(0, 600), lastStack: stack.slice(0, 1600) });
     });
 }
 
@@ -792,14 +798,79 @@ async function resetCurrentView() {
     data.routeContext = {};
     all[STORE_KEY] = data;
     await root.replaceVariables(all, { type: 'chat' });
-    writeDiagnostics({ phase: 'view-reset', app: '', route: '', lastAction: 'safe-reset-view' }, true);
+    writeDiagnostics({ phase: 'view-reset', app: '', route: '', lastAction: 'safe-reset-view' });
+}
+
+function lightStartEnabled() {
+    try { return getRootWindow().localStorage.getItem(LIGHT_START_KEY) === '1'; } catch { return false; }
+}
+
+function syncLightStart() {
+    const enabled = lightStartEnabled();
+    for (const el of getRootWindow().document.querySelectorAll('#yuyuan-extension-light, #yuyuan-safe-light')) el.checked = enabled;
+}
+
+function changeLightStart(event) {
+    const enabled = event.currentTarget.checked;
+    try {
+        const store = getRootWindow().localStorage;
+        if (enabled) store.setItem(LIGHT_START_KEY, '1');
+        else store.removeItem(LIGHT_START_KEY);
+    } catch { notify('无法保存轻量启动设置，请检查本地存储', 'error'); }
+    syncLightStart();
+}
+
+function safeFields(obj, keys) {
+    if (!obj || typeof obj !== 'object') return null;
+    const out = {};
+    for (const key of keys.split(' ')) {
+        const value = obj[key];
+        if (typeof value === 'boolean' || Number.isFinite(value)) out[key] = value;
+        else if (typeof value === 'string') out[key] = value.slice(0, 120);
+    }
+    return out;
+}
+
+function startTrace() {
+    const fields = 'id version light phase at started completed failed';
+    try {
+        const raw = getRootWindow().localStorage.getItem(START_TRACE_KEY);
+        if (!raw || raw.length > 16384) return null;
+        const trace = JSON.parse(raw);
+        return { current: safeFields(trace.current, fields), previous: safeFields(trace.previous, fields) };
+    } catch { return null; }
+}
+
+// Stop the runtime without calling diagnostics() on a potentially oversized save.
+function rememberBeforeSafe() {
+    const root = getRootWindow();
+    const api = root.__YUYUAN_API__;
+    let state;
+    try { state = api?.status?.(); } catch {}
+    const before = {
+        at: new Date().toISOString(),
+        lastRecorded: safeFields(readDiagnostics(), 'version at lastAction phase app route mainFloors dmCount groupCount'),
+        core: safeFields({ ...state, version: api?.version }, 'version alive loaded access eventsBound bindError'),
+        startTrace: startTrace(),
+    };
+    root.__YUYUAN_BEFORE_SAFE__ = before;
+    try { root.sessionStorage.setItem(BEFORE_SAFE_KEY, JSON.stringify(before)); } catch {}
 }
 
 function diagnosticsText(reason = 'manual') {
     const root = getRootWindow();
+    const safe = isSafeMode();
+    let beforeSafe;
+    if (safe) {
+        try { beforeSafe = root.__YUYUAN_BEFORE_SAFE__ || JSON.parse(root.sessionStorage.getItem(BEFORE_SAFE_KEY)); } catch {}
+    }
     let core = {};
-    try { core = root.__YUYUAN_API__?.diagnostics?.() || {}; } catch {}
-    return JSON.stringify({ extension: writeDiagnostics({ phase: reason }, true), core }, null, 2);
+    if (safe) core = { alive: false, loaded: false, access: 'safe-mode' };
+    else try { core = root.__YUYUAN_API__?.diagnostics?.() || {}; } catch {}
+    return JSON.stringify({
+        extension: writeDiagnostics({ phase: reason }, !safe, false),
+        core, startTrace: startTrace(), beforeSafe, lightStart: lightStartEnabled(),
+    }, null, 2);
 }
 
 function showSafeMode() {
@@ -814,6 +885,7 @@ function showSafeMode() {
                 <div class="yuyuan-safe-kicker">RECOVERY MODE</div>
                 <h2>芋圆机安全模式</h2>
                 <p>核心界面和常驻任务已停止。这里可以修复卡住的页面入口，聊天和其他内容不会被删除。</p>
+                <p><label><input type="checkbox" id="yuyuan-safe-light"> 轻量启动</label>　下次打开手机时生效</p>
                 <div class="yuyuan-safe-actions">
                     <button id="yuyuan-safe-reset" class="menu_button">重置当前页面入口</button>
                     <button id="yuyuan-safe-copy" class="menu_button">复制诊断信息</button>
@@ -823,6 +895,7 @@ function showSafeMode() {
                 <pre id="yuyuan-safe-diagnostics"></pre>
             </div>`;
         doc.body.appendChild(box);
+        box.querySelector('#yuyuan-safe-light').addEventListener('change', changeLightStart);
         box.querySelector('#yuyuan-safe-reset').addEventListener('click', async () => {
             try { await resetCurrentView(); notify('当前页面入口已重置，聊天内容未删除', 'success'); }
             catch (error) { notify(`修复失败：${error.message}`, 'error'); }
@@ -839,20 +912,21 @@ function showSafeMode() {
                 root.sessionStorage.removeItem(SAFE_MODE_KEY);
                 box.remove();
                 await loadCore({ force: true });
-                notify('芋圆机已恢复正常运行', 'success');
+                if (getStatus().tone === 'ok') notify('芋圆机已恢复正常运行', 'success');
             } catch (error) { notify(`恢复失败：${error.message}`, 'error'); showSafeMode(); }
             paintStatus();
         });
         box.querySelector('#yuyuan-safe-hide').addEventListener('click', () => { box.style.display = 'none'; });
     }
     box.style.display = 'flex';
+    syncLightStart();
     box.querySelector('#yuyuan-safe-diagnostics').textContent = diagnosticsText('safe-mode');
     paintStatus();
 }
 
 async function enterSafeMode() {
     const root = getRootWindow();
-    writeDiagnostics({ phase: 'enter-safe-mode', lastAction: 'enter-safe-mode' }, true);
+    rememberBeforeSafe();
     root.sessionStorage.setItem(SAFE_MODE_KEY, '1');
     await destroyRuntime();
     root.__YUYUAN_EXTENSION_ACTIVE__ = { version: EXTENSION_VERSION, startedAt: Date.now(), safeMode: true };
@@ -1163,21 +1237,42 @@ function getStatus() {
     if (isSafeMode()) return { tone: 'warn', text: '安全模式：核心任务已停止' };
     if (root.__YUYUAN_RUNTIME__?.source === 'script') return { tone: 'warn', text: '检测到旧脚本版，请停用旧脚本后刷新' };
     if (root.__YUYUAN_API__) {
-        const status = root.__YUYUAN_API__.status?.() || {};
+        let status;
+        try { status = root.__YUYUAN_API__.status?.() || {}; }
+        catch { return { tone: 'error', text: '无法读取核心状态' }; }
         if (status.bindError) return { tone: 'error', text: `点击事件未连接：${status.bindError}` };
         if (status.alive === false) return { tone: 'error', text: '核心实例已停止，请恢复正常启动' };
+        if (status.access === 'error') return { tone: 'error', text: '核心加载或资格验证失败，请检查网络后重试' };
+        if (status.access === 'closed') return { tone: 'warn', text: '资格登记已截止，此处没有有效凭证' };
+        if (status.access === 'expired') return { tone: 'warn', text: '本地使用资格已到期' };
+        if (status.legacyRemote) return { tone: 'warn', text: '旧版核心兼容模式' };
+        // bindEvents runs on first open, not on script load.
+        if (status.loaded !== true) return { tone: 'loading', text: '正在加载扩展核心…' };
         return { tone: 'ok', text: '扩展核心已加载' };
     }
     if (root.__YUYUAN_EXTENSION_LOAD_PROMISE__) return { tone: 'loading', text: '正在加载扩展核心…' };
     return { tone: 'error', text: '扩展核心未加载' };
 }
 
+let statusTimer = 0, statusSince = 0;
 function paintStatus() {
-    const el = getRootWindow().document.getElementById('yuyuan-extension-status');
+    const root = getRootWindow();
+    if (statusTimer) { root.clearTimeout(statusTimer); statusTimer = 0; }
+    const el = root.document.getElementById('yuyuan-extension-status');
     if (!el) return;
     const status = getStatus();
-    el.dataset.tone = status.tone;
-    el.textContent = status.text;
+    if (el.dataset.tone !== status.tone) el.dataset.tone = status.tone;
+    if (el.textContent !== status.text) el.textContent = status.text;
+    // Older loaders set an API shim before the actual bundle arrives.
+    if (status.tone === 'loading') {
+        statusSince ||= Date.now();
+        if (Date.now() - statusSince < 75000) statusTimer = root.setTimeout(paintStatus, 600);
+        else {
+            statusSince = 0;
+            el.dataset.tone = 'warn';
+            el.textContent = '核心尚未就绪，请检查网络后重试';
+        }
+    } else statusSince = 0;
 }
 
 function paintUiPrefs(panel = getRootWindow().document.getElementById('yuyuan-extension-settings')) {
@@ -1196,6 +1291,7 @@ function paintUiPrefs(panel = getRootWindow().document.getElementById('yuyuan-ex
     const dockEnabled = panel.querySelector('#yuyuan-extension-dock-enabled');
     const dockHandle = panel.querySelector('#yuyuan-extension-dock-handle');
     if (phoneEnabled) phoneEnabled.checked = prefs.phoneEnabled;
+    syncLightStart();
     if (floating) {
         floating.checked = prefs.floatingBall;
         floating.disabled = !prefs.phoneEnabled;
@@ -1286,6 +1382,7 @@ function registerSettingsPanel() {
                                 <label class="yuyuan-ext-toggle-row" for="yuyuan-extension-quick"><span><b>芋圆机按钮</b><small>在快捷回复栏中显示一键打开按钮</small></span><input id="yuyuan-extension-quick" type="checkbox"><i aria-hidden="true"></i></label>
                             </div>
                             <button id="yuyuan-extension-open" class="menu_button yuyuan-ext-primary">打开芋圆机</button>
+                            <label class="yuyuan-ext-toggle-row" for="yuyuan-extension-light"><span><b>轻量启动</b><small>打开芋圆机时闪退可尝试开启，下次打开生效</small></span><input id="yuyuan-extension-light" type="checkbox"><i aria-hidden="true"></i></label>
                             <details class="yuyuan-ext-more"><summary>维护工具</summary><div><button id="yuyuan-extension-rebind" class="menu_button">重新连接界面</button><button id="yuyuan-extension-safe" class="menu_button">安全模式</button><button id="yuyuan-extension-diag" class="menu_button">复制诊断</button></div></details>
                         </div>
                     </details>
@@ -1343,6 +1440,8 @@ function registerSettingsPanel() {
         </div>`;
     panel.querySelector('#yuyuan-extension-update-ready').hidden = !root.__YUYUAN_EXTENSION_UPDATED_VERSION__;
     host.appendChild(panel);
+    panel.querySelector('#yuyuan-extension-light').addEventListener('change', changeLightStart);
+    panel.querySelector('.inline-drawer-toggle').addEventListener('click', () => { syncLightStart(); paintStatus(); });
     const modules = [...panel.querySelectorAll('.yuyuan-ext-modules > .yuyuan-ext-module')];
     for (const module of modules) {
         module.addEventListener('toggle', () => {
